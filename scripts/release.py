@@ -1,18 +1,19 @@
-"""Protected tag jobs for this skill only. Run with python -B -m scripts.release <job>."""
+"""Multi-skill release and independent marketplace recovery. Run with python -B -m scripts.release <job>."""
 
 import argparse
 import base64
-import datetime
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
 
-from scripts import marketplace
+from scripts import artifacts, continuation, marketplace, provenance
 from scripts.artifacts import (
     BRANCH,
     ROOT,
@@ -44,12 +45,25 @@ def run(*cmd, env=None, cwd=None):
     return p.stdout.decode().strip()
 
 
+class WriteConflict(Blocked):
+    """Refresh a contended index entry before deciding whether it is safe to retry."""
+
+
+def index_path(skill, name):
+    artifacts.parse_tag(f"{skill}-v0.0.0")
+    if name not in ("update.json", "marketplace.json", continuation.FILE):
+        match = re.fullmatch(r"submissions/([0-9.]+)\.json", name)
+        check(match, "Invalid receipt path")
+        artifacts.version_number(match[1])
+    return f"/contents/{skill}/{name}"
+
+
 def github(cfg, endpoint, *, body=None, optional=False):
     # Only the protected index path may use the short-lived GitHub App token.
     token = os.environ.get("GH_TOKEN")
     if body is not None:
         token = os.environ.get("INDEX_WRITE_TOKEN")
-        check(endpoint.startswith(f"/contents/{SKILL}/") and ".." not in endpoint
+        check(endpoint == index_path(cfg["skill"], endpoint.split("/", 3)[-1])
               and body.get("branch") == BRANCH and token, "Missing or invalid scoped index writer")
     req = urllib.request.Request(
         "https://api.github.com/repos/" + cfg["repository"] + endpoint,
@@ -62,6 +76,8 @@ def github(cfg, endpoint, *, body=None, optional=False):
     except urllib.error.HTTPError as exc:
         if optional and exc.code == 404:
             return None
+        if body is not None and exc.code in (409, 422):
+            raise WriteConflict("Concurrent index change") from None
         raise Blocked(f"GitHub operation failed (HTTP {exc.code}). Inspect protected run") from None
 
 
@@ -69,20 +85,32 @@ class Registry:
     """The contents API requires an exact blob SHA on update. No force pushes."""
     def __init__(self, cfg):
         self.cfg = cfg
+        self.skill = cfg["skill"]
 
     def read(self, name):
-        data = github(self.cfg, f"/contents/{SKILL}/{name}?ref={BRANCH}", optional=True)
+        data = github(self.cfg, index_path(self.skill, name) + f"?ref={BRANCH}", optional=True)
         if data is None:
             return None, None
         check(data["type"] == "file", "Invalid index entry")
         return json.loads(base64.b64decode(data["content"])), data["sha"]
 
     def write(self, name, value, expected_sha):
-        body = {"branch": BRANCH, "message": f"{SKILL}: update {name}",
+        body = {"branch": BRANCH, "message": f"{self.skill}: update {name}",
                 "content": base64.b64encode(encoded(value)).decode()}
         if expected_sha:
             body["sha"] = expected_sha
-        result = github(self.cfg, f"/contents/{SKILL}/{name}", body=body)
+        path = index_path(self.skill, name)
+        for attempt in range(4):
+            try:
+                result = github(self.cfg, path, body=body)
+                break
+            except WriteConflict:
+                # Another skill may have advanced the shared Git branch. Never
+                # overwrite a concurrent reservation, even an identical one.
+                _, current_sha = self.read(name)
+                if current_sha != expected_sha or attempt == 3:
+                    raise
+                time.sleep(0.5 * (2 ** attempt))
         check(self.read(name) == (value, result["content"]["sha"]), "Registry read-back failed")
         return result["content"]["sha"]
 
@@ -95,6 +123,7 @@ def promote(records, manifest, *, withdraw=False):
 
 
 def guard():
+    """Optional v2 local audit for legacy tag environments, with no write path."""
     files = skill_files()
     cfg = metadata(files)
     authorize(cfg, os.environ, (ROOT / ".github/CODEOWNERS").read_text(encoding="utf-8"))
@@ -117,9 +146,9 @@ def guard():
 
 def package(files, cfg, commit):
     payload = pack(files)
-    now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    now = run("git", "show", "-s", "--format=%cI", commit)
     run_url = f"https://github.com/{cfg['repository']}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
-    notes = os.environ.get("RELEASE_NOTES", "").strip() or run("git", "show", "-s", "--format=%s", commit)
+    notes = f"{cfg['slug']} {cfg['version']} ({commit[:12]})"
     check(0 < len(notes) <= 2000, "Missing or oversized release notes")
     manifest = build_manifest(files, payload, commit, now, notes, run_url)
     name = manifest["zip_url"].split("/")[-1]
@@ -130,6 +159,8 @@ def package(files, cfg, commit):
     verify_bundle(WORK, files, commit)
     with tempfile.TemporaryDirectory() as temp:
         _, root = marketplace.preflight(payload, manifest, Path(temp))
+        if cfg["skill"] != SKILL:
+            return
         output = run(sys.executable, "-B", "-I", "-c",
                      "import runpy,sys;sys.path.insert(0,'scripts');"
                      "sys.argv=['hosting_cli.py','--version'];"
@@ -177,7 +208,7 @@ def verified_release(files, cfg, commit, tag):
     release = github(cfg, f"/releases/tags/{tag}")
     check(release["tag_name"] == tag and release.get("immutable") is True
           and not release["draft"] and not release["prerelease"], "Require immutable stable release")
-    names = {f"{SKILL}-{cfg['version']}.zip", "release.json", "SHA256SUMS"}
+    names = {f"{cfg['skill']}-{cfg['version']}.zip", "release.json", "SHA256SUMS"}
     assets = release["assets"]
     check(len(assets) == len(names) and {a["name"] for a in assets} == names, "Unexpected release asset list")
     with tempfile.TemporaryDirectory() as temp:
@@ -190,17 +221,97 @@ def verified_release(files, cfg, commit, tag):
         return verify_bundle(Path(temp), files, commit)
 
 
+def pending():
+    """Discover pending entries on the protected index without running any skill code."""
+    provenance.trusted_main(github, run, os.environ)
+    output("skills", json.dumps(continuation.discover(run), separators=(",", ":")))
+
+
+def source_event():
+    return json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())
+
+
+def reconcile_pending(records, cfg):
+    binding, _ = records.read("marketplace.json")
+    version = (binding or {}).get("pending_version")
+    if not version:
+        return
+    artifacts.version_number(version)
+    skill = cfg["skill"]
+    tag = f"{skill}-v{version}"
+    marker, _ = records.read(f"submissions/{version}.json")
+    check(marker and (marker.get("state") in ("pending_review", "available")
+                      or (binding.get("verified") is True and marker.get("state") in ("unknown", "submitting"))),
+          "Submission outcome unknown. Check the publisher console before retrying")
+    commit = marker["commit"]
+    check(re.fullmatch("[0-9a-f]{40}", commit)
+          and run("git", "rev-parse", f"refs/tags/{tag}^{{commit}}") == commit, "Receipt commit mismatch")
+    run("git", "merge-base", "--is-ancestor", commit, "HEAD")
+    files = artifacts.files_at(commit, skill)
+    pinned = metadata(files)
+    check(pinned["skill"] == skill and pinned["version"] == version, "Pending release identity changed")
+    raw, manifest = verified_release(files, pinned, commit, tag)
+    state, _ = marketplace.submit(manifest, raw, records,
+                                  {"SKILLHUB_ACCOUNT_ID": os.environ["SKILLHUB_ACCOUNT_ID"]},
+                                  reconcile=True)
+    print(f"{skill} {version}: {state}")
+    return state
+
+
+def output(name, value):
+    check("\n" not in value and "\r" not in value, "Unexpected multiline output")
+    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
+        print(f"{name}={value}", file=stream)
+
+
 def main(job):
-    files, cfg, commit, tag = guard()
     if job == "guard":
+        return guard()
+    if job == "continuations":
+        check(os.environ["GITHUB_EVENT_NAME"] == "workflow_run", "Wrong dispatcher")
+        provenance.trusted_main(github, run, os.environ)
+        provenance.check_sync_event(source_event())
+        output("targets", json.dumps(continuation.discover(run, resume=True), separators=(",", ":")))
+        return
+    if job in ("pending", "sync"):
+        check(os.environ["GITHUB_EVENT_NAME"] == "schedule" and not os.getenv("SKILLHUB_TOKEN"),
+              "Only read-only reconciliation is allowed on schedule")
+        if job == "pending":
+            return pending()
+        cfg = provenance.trusted_main(github, run, os.environ)
+        skill = os.environ["SYNC_SKILL"]
+        artifacts.parse_tag(skill + "-v0.0.0")
+        cfg["skill"] = skill
+        check(os.environ.get("SKILLHUB_ACCOUNT_ID", "").isdigit(), "Missing publisher account")
+        try:
+            return reconcile_pending(Registry(cfg), cfg)
+        except Blocked:
+            # Retain the reservation for inspection. One unresolved store entry
+            # must not suppress the continuation event for independent skills.
+            print(f"::warning::Check the reserved SkillHub submission for {skill}. No automatic resubmission.")
+            return "blocked"
+
+    files, cfg, commit, tag = provenance.source_for_run(github, run)
+    op = os.environ["OPERATION"]
+    if op == "resume":
+        continuation.validate(Registry(cfg), tag, os.environ["DEFERRED_RUN"])
+    if job == "resolve":
+        output("skill", cfg["skill"])
+        output("tag", tag)
         return
     if job == "package":
+        check(op == "publish", "Recovery must reuse existing release assets")
         package(files, cfg, commit)
         return
+    check(job == op or (op in ("publish", "resume") and job == "store"), "Wrong job for this source event")
+    records = Registry(cfg)
     if job == "publish":
+        _, proposed = verify_bundle(WORK, files, commit)
+        current, _ = records.read("update.json")
+        if current and current["version"] != proposed["version"]:
+            updated_index(current, proposed)
         create(files, cfg, commit, tag)
     raw, manifest = verified_release(files, cfg, commit, tag)
-    records = Registry(cfg)
     if job in ("publish", "index", "withdraw"):
         promote(records, manifest, withdraw=job == "withdraw")
         print("GitHub release verified:", tag, commit, manifest["sha256"])
@@ -208,8 +319,15 @@ def main(job):
     else:
         current, _ = records.read("update.json")
         check(manifest == current, "Only the current stable recommendation can be submitted")
-        state, item_id = marketplace.submit(manifest, raw, records, os.environ,
-                                            reconcile=job == "reconcile")
+        binding, _ = records.read("marketplace.json")
+        if (binding or {}).get("pending_version") not in (None, cfg["version"]):
+            state = reconcile_pending(records, cfg)
+            if state == "pending_review" and op == "publish":
+                continuation.record(records, manifest, binding["pending_version"], source_event()["workflow_run"]["id"])
+                print(f"SkillHub submission deferred until previous approval: {tag}")
+                return
+            check(state == "available", "Previous version still under review")
+        state, item_id = marketplace.submit(manifest, raw, records, os.environ, reconcile=job == "reconcile")
         print(f"SkillHub {state} | item={item_id} | tag={tag} | commit={commit}")
 
 
@@ -222,7 +340,8 @@ def _report_failure(error_type, _error, _traceback):
 if __name__ == "__main__":
     sys.excepthook = _report_failure
     cli = argparse.ArgumentParser()
-    cli.add_argument("job", choices=("guard", "package", "publish", "index", "withdraw", "store", "reconcile"))
+    cli.add_argument("job", choices=("guard", "resolve", "continuations", "pending", "sync", "package", "publish",
+                                     "index", "withdraw", "store", "reconcile"))
     args = cli.parse_args()
     try:
         main(args.job)

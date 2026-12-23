@@ -9,29 +9,63 @@ import stat
 import zipfile
 from pathlib import Path
 
+from scripts.discovery import (
+    MAX_BYTES,
+    MAX_FILES,
+    Blocked,
+    check,
+    check_path,
+    frontmatter,
+    is_windows_device,
+    read_tree,
+    read_workspace,
+    validate_contents,
+    validate_paths,
+)
+
+REPOSITORY = "NateHuangHao/newlabx-skills"
+REPOSITORY_ID = "1508031368"
+PUBLISHER = "user_e80c6639"
 ROOT = Path(__file__).resolve().parents[1]
 SKILL = "newlabx-static-hosting"
+HOSTING_SLUG = SKILL + "-team"
 SOURCE = ROOT / "skills" / SKILL
 BRANCH = "release-index"
 INDEX = f"{SKILL}/update.json"
 PINNED = {"SKILL.md", "config.json", "scripts/hosting_cli.py", "scripts/hosting_update.py",
           "scripts/hosting_update_source.py", "scripts/hosting_update_install.py"}
-MAX_BYTES = 4 * 1024 * 1024
-
-
-class Blocked(RuntimeError):
-    """Errors safe to print in CI, containing no secrets or subprocess output."""
-
-
-def check(ok, reason):
-    if not ok:
-        raise Blocked(reason)
 
 
 def version_number(value):
-    check(re.fullmatch(r"(?:0|[1-9]\d{0,8})(?:\.(?:0|[1-9]\d{0,8})){2}", value or "", re.ASCII),
+    pattern = r"(?:0|[1-9]\d{0,8})(?:\.(?:0|[1-9]\d{0,8})){2}"
+    check(isinstance(value, str) and re.fullmatch(pattern, value, re.ASCII),
           "A stable MAJOR.MINOR.PATCH version is required")
     return tuple(map(int, value.split(".")))
+
+
+def _skill_id(skill):
+    check(isinstance(skill, str) and 2 <= len(skill) <= 128
+          and re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", skill)
+          and skill != HOSTING_SLUG and not is_windows_device(skill), "Invalid or reserved skill ID")
+    return skill
+
+
+def parse_tag(tag):
+    """Match the rightmost version suffix so skill names can contain -v and digits."""
+    check(isinstance(tag, str), "Missing skill tag")
+    skill, separator, version = tag.rpartition("-v")
+    check(separator, "Missing stable version suffix")
+    version_number(version)
+    return _skill_id(skill), version
+
+
+def _identity(skill, version):
+    return {
+        "schema": 1, "skill": skill, "version": version, "repository": REPOSITORY,
+        "repository_id": REPOSITORY_ID, "publisher": PUBLISHER, "skill_id": "",
+        "slug": HOSTING_SLUG if skill == SKILL else skill,
+        "update_url": f"https://raw.githubusercontent.com/{REPOSITORY}/{BRANCH}/{skill}/update.json",
+    }
 
 
 def sha(data):
@@ -44,22 +78,28 @@ def encoded(value):
 
 def check_identity(cfg):
     """Require the pinned repository and SkillHub identity before packaging."""
-    check(cfg.get("schema") == 1 and cfg.get("skill") == SKILL, "Unknown skill")
+    skill = _skill_id(cfg.get("skill"))
+    check(type(cfg.get("schema")) is int and cfg["schema"] == 1, "Unknown schema")
+    if skill != SKILL:
+        check(all(cfg.get(k) == v for k, v in _identity(skill, cfg.get("version")).items()),
+              "Invalid repository or skill identity")
     version_number(cfg.get("version"))
     repo = cfg["repository"]
     check(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9][\w.-]+", repo, re.ASCII)
           and re.fullmatch("[1-9][0-9]*", str(cfg["repository_id"])), "Set the approved GitHub owner, repo and ID")
-    check(cfg.get("update_url") == f"https://raw.githubusercontent.com/{repo}/{BRANCH}/{INDEX}",
+    check(cfg.get("update_url") == f"https://raw.githubusercontent.com/{repo}/{BRANCH}/{skill}/update.json",
           "Update URL must match the skill-specific release index")
     check(re.fullmatch(r"[A-Za-z0-9_-]{2,80}", cfg["publisher"])
           and cfg["publisher"].lower() != "user_3488f6a4", "Set a verified team publisher")
     check(re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", cfg["slug"])
-          and cfg["slug"] != SKILL, "Choose the new team slug")
-    check(cfg["skill_id"] == "" or str(cfg["skill_id"]).isdigit(), "Invalid SkillHub item ID")
+          and cfg["slug"] == (HOSTING_SLUG if skill == SKILL else skill), "Unexpected public slug")
+    check(cfg["skill_id"] == "" or re.fullmatch(r"[1-9][0-9]*", str(cfg["skill_id"])), "Invalid SkillHub item ID")
 
 
 def authorize(cfg, env, codeowners):
+    """Compatibility guard for v2 static-hosting release fixtures."""
     check_identity(cfg)
+    check(cfg["skill"] == SKILL, "Legacy guard only accepts the original skill")
     repo = cfg["repository"]
     allowed = {a.strip() for a in env["RELEASE_ACTORS"].split(",") if a.strip()}
     check(env["GITHUB_REPOSITORY"] == repo
@@ -83,52 +123,76 @@ def authorize(cfg, env, codeowners):
           "Unapproved SkillHub identity")
 
 
-def skill_files(base=SOURCE):
-    files = {}
-    check(not base.is_symlink() and not base.parent.is_symlink(), "Linked source directory")
-    for p in sorted(base.rglob("*")):
-        name = p.relative_to(base).as_posix()
-        check(not p.is_symlink(), "No symlinks in skill")
-        if p.is_dir():
-            continue
-        if "__pycache__" in p.parts and p.suffix == ".pyc":
-            continue
-        check(p.is_file() and p.stat().st_size <= MAX_BYTES and
-              name in PINNED,
-              "Unexpected file in skill")
-        data = p.read_bytes()
-        text = data.decode("utf-8")
-        check(not re.search(r"skh_[a-zA-Z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[\w]{20,}"
-                            r"|-----BEGIN [A-Z ]*PRIVATE KEY-----|AKIA[0-9A-Z]{16}"
-                            r"""|(?i:NEWLABX_HOSTING_KEY\s*=\s*["'][^"']{8,})""", text),
-              "Sensitive material detected in skill")
-        if name.endswith(".py"):
-            compile(data, name, "exec")
-        files[name] = data
-    check(PINNED <= set(files) and sum(map(len, files.values())) <= MAX_BYTES,
-          "Incomplete or oversized skill")
-    return files
+def _unique_config(pairs):
+    result = dict(pairs)
+    check(len(result) == len(pairs), "Duplicate config key")
+    return result
 
 
 def metadata(files):
-    cfg = json.loads(files["config.json"])
-    check_identity(cfg)
-    lines = files["SKILL.md"].decode().splitlines()
-    check(lines and lines[0] == "---" and "---" in lines[1:], "Invalid SKILL.md")
-    fields = {}
-    for line in lines[1:lines.index("---", 1)]:
-        key, _, value = line.partition(":")
-        if key in {"name", "slug", "license", "version", "summary", "displayName"}:
-            check(key not in fields, "Duplicate metadata")
-            fields[key] = value.strip().strip("\"'")
-    check(fields.get("slug") == fields.get("name") == cfg["slug"]
-          and fields.get("version") == cfg["version"] and fields.get("license") == "MIT"
-          and fields.get("displayName") and fields.get("summary"), "Inconsistent SKILL.md")
-    tree = ast.parse(files["scripts/hosting_cli.py"])
-    versions = [ast.literal_eval(node.value) for node in tree.body if isinstance(node, ast.Assign)
-                and any(isinstance(t, ast.Name) and t.id == "VERSION" for t in node.targets)]
-    check(versions == [cfg["version"]], "CLI version mismatch")
+    """Read identity from SKILL.md. Only the original client has a bundled config."""
+    check("SKILL.md" in files, "Missing SKILL.md")
+    fields = frontmatter(files["SKILL.md"])
+    slug = fields.get("slug")
+    check(slug and fields.get("name") == slug and fields.get("license") == "MIT"
+          and fields.get("displayName") and fields.get("description"), "Inconsistent SKILL.md")
+    version = fields.get("version")
+    version_number(version)
+    if slug != HOSTING_SLUG:
+        check(slug != SKILL, "Reserved legacy listing")
+        validate_paths(files)
+        return _identity(_skill_id(slug), version)
+
+    validate_paths(files, PINNED)
+    try:
+        cfg = json.loads(files["config.json"], object_pairs_hook=_unique_config)
+        check(isinstance(cfg, dict) and cfg.keys() == _identity(SKILL, version).keys()
+              and cfg["skill"] == SKILL and cfg["version"] == version and fields.get("summary"),
+              "Inconsistent static hosting metadata")
+        check_identity(cfg)
+        tree = ast.parse(files["scripts/hosting_cli.py"])
+        versions = [ast.literal_eval(node.value) for node in tree.body if isinstance(node, ast.Assign)
+                    and any(isinstance(t, ast.Name) and t.id == "VERSION" for t in node.targets)]
+        check(versions == [version], "CLI version mismatch")
+    except (ValueError, TypeError, SyntaxError):
+        raise Blocked("Invalid static hosting configuration or version") from None
     return cfg
+
+
+def _validate(files, skill=None):
+    cfg = metadata(files)
+    if skill is not None:
+        check(cfg == _identity(_skill_id(skill), cfg["version"]), "Skill identity or directory mismatch")
+    validate_contents(files)
+    return cfg
+
+
+def skill_files(base=SOURCE):
+    """Inspect a working directory or an extracted payload, including untracked files."""
+    base = Path(base)
+    files = read_workspace(base)
+    _validate(files, base.name if base.parent.name == "skills" else None)
+    return files
+
+
+def discover():
+    """Check every skill on pull requests, without running skill-provided commands."""
+    base = ROOT / "skills"
+    check(base.is_dir(), "Missing skills directory")
+    check_path(base)
+    skills = {}
+    for folder in sorted(base.iterdir()):
+        skill = _skill_id(folder.name)
+        skills[skill] = _validate(read_workspace(folder), skill)
+    check(skills, "No skills found")
+    return skills
+
+
+def files_at(commit, skill):
+    """The release source is the named skill in one commit, never the mutable checkout."""
+    files = read_tree(ROOT, commit, _skill_id(skill))
+    _validate(files, skill)
+    return files
 
 
 def pack(files):
@@ -148,13 +212,18 @@ def unpack(raw, digests, target=None, *, marketplace=False):
     check(len(raw) < MAX_BYTES * 2, "Oversized archive")
     with zipfile.ZipFile(io.BytesIO(raw)) as z:
         entries = z.infolist()
+        check(len(entries) <= MAX_FILES * 2 + 1, "Unexpected archive size")
+        seen = set()
+        dirs = {name[:i + 1] for name in digests for i, char in enumerate(name) if char == "/"}
         check(sum(i.file_size for i in entries) <= MAX_BYTES * 2, "Oversized extracted archive")
         for i in entries:
             name = i.filename
-            check(stat.S_IFMT(i.external_attr >> 16) in (0, stat.S_IFREG, stat.S_IFDIR),
+            check(i.orig_filename == name and name not in seen, "Duplicate or invalid archive path")
+            seen.add(name)
+            check(stat.S_IFMT(i.external_attr >> 16) in (0, stat.S_IFDIR if i.is_dir() else stat.S_IFREG),
                   "Unexpected member type")
             if i.is_dir():
-                check(name == "scripts/", "Unexpected directory")
+                check(name in dirs and i.file_size == 0, "Unexpected directory")
                 continue
             if marketplace and name == "_meta.json":
                 continue
@@ -165,7 +234,7 @@ def unpack(raw, digests, target=None, *, marketplace=False):
             check(sha(data) == digests[name], "File digest mismatch")
             files[name] = data
     check(set(files) == set(digests), "Missing payload entry")
-    metadata(files)
+    _validate(files)
     if target is not None:
         target.mkdir(exist_ok=False)
         for name, data in files.items():
@@ -177,11 +246,12 @@ def unpack(raw, digests, target=None, *, marketplace=False):
 
 def build_manifest(files, payload, commit, published_at, notes, run):
     cfg = metadata(files)
-    ver = cfg["version"]
-    tag = f"{SKILL}-v{ver}"
-    name = f"{SKILL}-{ver}.zip"
+    skill, ver = cfg["skill"], cfg["version"]
+    tag = f"{skill}-v{ver}"
+    name = f"{skill}-{ver}.zip"
+    compatibility = "Python >= 3.9" if skill == SKILL else "SKILL.md"
     return dict(cfg, channel="stable", tag=tag, commit=commit, release_notes=notes,
-                compatibility="Python >= 3.9", published_at=published_at, run_url=run,
+                compatibility=compatibility, published_at=published_at, run_url=run,
                 zip_url=f"https://github.com/{cfg['repository']}/releases/download/{tag}/{name}",
                 size=len(payload), sha256=sha(payload),
                 files={k: sha(v) for k, v in files.items()})
@@ -189,7 +259,7 @@ def build_manifest(files, payload, commit, published_at, notes, run):
 
 def verify_bundle(folder, files, commit):
     cfg = metadata(files)
-    name = f"{SKILL}-{cfg['version']}.zip"
+    name = f"{cfg['skill']}-{cfg['version']}.zip"
     raw = (folder / name).read_bytes()
     manifest = json.loads((folder / "release.json").read_bytes())
     check((folder / "release.json").read_bytes() == encoded(manifest)

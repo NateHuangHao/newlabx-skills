@@ -6,12 +6,26 @@
 
 ## 在同一个仓库维护多个技能
 
-每个技能在 `skills/<技能名>/` 下独立维护。当前已接入发布流程的只有 `skills/newlabx-static-hosting/`。以后新增技能可以复用仓库、评审流程和通用工具，各自决定发布时间与版本号。
+仓库完成[一次性发布配置](RELEASING.md)后，新增技能只需提交一个独立目录。例子中的笔记技能只包含 `skills/newlabx-notes/SKILL.md`。
 
-1. 为新技能创建单独的目录和 `SKILL.md`，把运行脚本及资源放在该目录内。测试放在仓库的 `tests/` 下，避免把开发工具和其他技能一起打包。
-2. 通过 PR 登记技能目录、负责人、许可及测试命令。配置该技能的文件白名单、打包入口和独立工作流触发条件。当前 `scripts/artifacts.py` 及 `release.yml` 只处理静态托管。
-3. 每个技能用自己的 `<技能名>-v<版本>` 标签、发布并发组和受保护的标签规则。版本索引写入 `release-index` 分支的 `<技能名>/update.json`。客户端只读取本技能的索引，避免被仓库里另一个技能的最新版本影响。
-4. 每个技能分别核对发布账号、公开技能名、条目 ID 和命名空间，使用单独的受保护环境或独立变量作用域。在各自的索引目录保存 `marketplace.json` 与 `submissions/`。不要覆盖现有技能的条目或共用其首发回执。
+```markdown
+---
+name: newlabx-notes
+slug: newlabx-notes
+displayName: NewLabX 笔记整理
+version: 1.0.0
+description: 将会议笔记整理成摘要和行动清单。
+license: MIT
+---
+请根据用户提供的会议记录，整理决定、负责人和截止日期。
+```
+
+1. 目录名与 `name`、`slug` 一致。使用 2–128 位小写英文字母、数字及单连字符，开头和结尾为字母或数字，避开 Windows 设备保留名。每项元数据写在一行，正文不能为空。当前仓库采用 MIT 许可，请确认有权公开全部内容。
+2. 可选的脚本、资料和图片分别放在同目录的 `scripts/`、`references/` 和 `assets/` 下。纯文档技能无需 CLI、配置文件或单独的工作流。根目录只放 `SKILL.md`。具体文件类型和大小限制见[发布手册](RELEASING.md)。
+3. 通过 PR 合入 `main`。授权发布人给已合入的提交推送一个稳定版标签。例如 `newlabx-notes-v1.0.0`。普通提交以及合入操作不会发布。
+4. 工作流校验该技能并生成 GitHub Release，更新本技能的稳定索引，再用同一份内容向 SkillHub 提审。平台审核通过、可下载且内容一致后标为已上架。前一版仍待审时，核实其上架后自动续提最新的稳定推荐。新版本改动技能内容及版本号后再打新标签，无需回填商店条目 ID。
+
+静态托管保留旧目录 `newlabx-static-hosting`、公开名 `newlabx-static-hosting-team` 和原有的脚本及配置校验。其他技能不能占用这两个标识。用户按各技能的 `release-index/<id>/update.json` 查找稳定版本，避免安装到其他技能。
 
 ## 已有用户
 
@@ -33,7 +47,6 @@ python3 scripts/hosting_cli.py url my-site
 
 ## 协作与发布
 
-1. 贡献者在分支或 fork 提交 PR，说明改动、兼容性和验证结果。禁止添加用户网站、密钥、日志或本机配置。
-2. 从仓库根目录运行 `python3 -B -m unittest tests.test_hosting_cli_delta tests.test_hosting_upgrade tests.test_release -v`。可选的原版重装测试读取 `NEWLABX_LEGACY_ZIP`，只使用核验过的 1.0.0 原包。
-3. 由独立维护者审查。修改工作流、发布来源或安装逻辑需对应代码所有者批准。发布前按[发布手册](RELEASING.md)核对分支和标签保护、发行权限与发布账号。
-4. 技能标签触发一次打包。经验证的不可变 GitHub Release 提供稳定版，SkillHub 提审复用同一份内容。仅合并到主分支不会触发上架，也不会自动替换本地安装。
+- 通过分支或 fork 提交 PR，说明改动和验证结果。不要加入密钥、用户网站、日志或本机配置。
+- 在仓库根目录运行 `python3 -B -c "from scripts.artifacts import discover; print(sorted(discover()))"` 校验全部技能。测试命令见[发布手册](RELEASING.md)。原版重装用例通过 `NEWLABX_LEGACY_ZIP` 读取核验过的原版 ZIP。
+- 所有更改都经 PR 和最新的 `verify` 检查。仓库所有者可独立合入自己的 PR。其他维护者需要独立批准和对应的代码所有者审查。发布人由仓库策略统一管理。

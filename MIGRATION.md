@@ -14,7 +14,7 @@
 
 ## 如何找到团队商店条目
 
-发布账号为 `user_e80c6639`，公开技能名为 `newlabx-static-hosting-team`。账号名与平台分配的命名空间可能不同。首次审核期间，绑定记录可能尚未生成或显示 `verified=false`。此时不要猜测商店链接、安装同名技能或修改现有安装。
+发布账号为 `user_e80c6639`，公开技能名为 `newlabx-static-hosting-team`。账号名与平台分配的命名空间可能不同。发布工作流会自动同步条目编号和审核结果，用户无需手工设置。请只查询静态托管的索引，仓库中其他技能的最新版不会改变本技能的更新来源。首次审核期间，绑定记录可能尚未生成或显示 `verified=false`。此时不要猜测商店链接、安装同名技能或修改现有安装。
 
 1. 核对上表中的绑定记录。只有 `verified=true`、`publisher` 与 `slug` 匹配、`account_id` 和 `item_id` 都是正整数时才继续。读取 `namespace` 作为商店公开名称。内部下载名 `internal_slug` 仅用于校验。
 2. 在 SkillHub 查找 `@<namespace>/newlabx-static-hosting-team`。将 `<namespace>` 替换为记录中的真实值。核对发布者及版本。若无法找到或身份不符，保留原安装。

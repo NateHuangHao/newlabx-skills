@@ -14,7 +14,15 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-from scripts.artifacts import Blocked, check, sha, unpack, version_number
+from scripts.artifacts import (
+    Blocked,
+    check,
+    check_identity,
+    metadata,
+    sha,
+    unpack,
+    version_number,
+)
 
 HOST = "https://api.skillhub.cn"
 CLI_VERSION = "2026.8.5"
@@ -73,7 +81,9 @@ def publish(cli, skill, manifest, token=None):
 
 def preflight(raw, manifest, directory):
     target = directory / "payload"
-    unpack(raw, manifest["files"], target)
+    check(len(raw) == manifest["size"] and sha(raw) == manifest["sha256"], "Wrong release archive")
+    files = unpack(raw, manifest["files"], target)
+    check(all(manifest.get(k) == v for k, v in metadata(files).items()), "Wrong release identity")
     cli = cli_files(directory)
     result = publish(cli, target, manifest)
     check(result.get("dryRun") and result["slug"] == manifest["slug"]
@@ -112,7 +122,7 @@ def _coordinates(data, slug, expected=""):
         ns = {}
     check(ns is None or isinstance(ns, dict), "Invalid SkillHub namespace")
     ns = ns or {}
-    check(ns.get("publicSlug", slug) == slug, "Public slug mismatch")
+    check(ns.get("publicSlug", slug) == data.get("publicSlug", slug) == slug, "Public slug mismatch")
     for value in (ns.get("handle"), data.get("namespaceHandle")):
         if value is not None:
             names.append(value)
@@ -160,7 +170,7 @@ def listing(cfg, item_id, account_id, *, namespace=None, observed=None):
     _match_ids(item_id, skill.get("skillId"), skill.get("id"), detail.get("skillId"), detail.get("id"),
                required=latest != cfg["version"], message="Missing or conflicting SkillHub entry ID")
     _match_ids(account_id, detail["owner"].get("id"), detail["owner"].get("userId"),
-               detail.get("ownerId"), skill.get("ownerId"),
+               detail.get("ownerId"), skill.get("ownerId"), detail["namespace"].get("ownerId"),
                required=False, message="SkillHub owner ID mismatch")
     if latest == cfg["version"]:
         args = urllib.parse.urlencode({"slug": slug, "namespace": actual, "version": latest})
@@ -171,106 +181,148 @@ def listing(cfg, item_id, account_id, *, namespace=None, observed=None):
             meta = json.loads(z.read("_meta.json"))
             check(meta["slug"] in (slug, internal) and meta["version"] == latest
                   and str(meta["ownerId"]) == account_id, "Downloaded publisher metadata mismatch")
-            _match_ids(item_id, meta.get("skillId"), required=False, message="Downloaded skill ID mismatch")
+            _match_ids(item_id, meta.get("skillId"), meta.get("id"),
+                       required=False, message="Downloaded skill ID mismatch")
     if observed is not None:
         observed.update(namespace=actual, internal_slug=internal)
     return latest
 
 
+def _destination(manifest, env, identity, binding, previous):
+    """Use this skill's protected receipt. Legacy operator pins may narrow it, never replace it."""
+    version = manifest["version"]
+    pin = env.get("SKILLHUB_ITEM_ID")
+    requested = env.get("SKILLHUB_NAMESPACE", "AUTO" if pin is None else identity["publisher"])
+    if binding is None:
+        check(pin in (None, "NEW") and not manifest["skill_id"] and previous is None,
+              "No trusted SkillHub binding")
+        return "NEW", "" if requested == "AUTO" else _namespace(requested)
+
+    check(all(binding.get(k) == v for k, v in identity.items()), "Store binding changed")
+    check(binding.get("skill", manifest["skill"]) == manifest["skill"], "Wrong skill registry")
+    check(binding.get("pending_version", version) == version,
+          "Reconcile the outstanding submission before publishing a new version")
+    item_id = str(binding["item_id"])
+    check(re.fullmatch(r"[1-9][0-9]*", item_id), "Unresolved first submission. Verify with SkillHub")
+    # A receipt must belong to the very release that reserved the first publication.
+    first = binding["first_version"] == version and previous is not None
+    check(pin is None or pin == item_id or (pin == "NEW" and first), "Incorrect SkillHub ID pin")
+    check(str(manifest["skill_id"]) == item_id or
+          (manifest["skill_id"] == "" and (pin is None or first)), "Unexpected configured listing ID")
+    bound = binding.get("namespace", "")
+    if bound:
+        _namespace(bound)
+        check(requested == "AUTO" or requested == bound, "SkillHub namespace differs from receipt")
+    # Only old, manually pinned records can lack a verification bit. In particular,
+    # a numeric ID in a pending or rejected receipt is not enough to ship an update.
+    verified = binding.get("verified", pin == item_id)
+    check(first or verified is True, "Reconcile first publication before submitting another version")
+    if pin is None and verified:
+        check(bound and binding.get("internal_slug"), "Missing verified SkillHub coordinate")
+    return item_id, bound or ("" if requested == "AUTO" else _namespace(requested))
+
+
+def _receipt(result, version, item_id, account_id, slug, namespace):
+    actual = str(result.get("skillId") or "")
+    check(re.fullmatch(r"[1-9][0-9]*", actual) and (item_id == "NEW" or actual == item_id),
+          "Unexpected SkillHub receipt ID")
+    _match_ids(actual, result.get("id"), required=False, message="Conflicting SkillHub receipt IDs")
+    _match_ids(account_id, result.get("ownerId"), result.get("userId"),
+               required=False, message="Unexpected receipt owner")
+    check(result.get("version", version) == version and not result.get("dryRun")
+          and result.get("publicSlug", result.get("slug", slug)) == slug,
+          "Unexpected SkillHub receipt")
+    assigned = _coordinates(result, slug, namespace)
+    state = result.get("status")
+    check(state in ("rejected", "failed", "pending_review", "approved", "published", "active", "success"),
+          "Unknown store response")
+    return actual, assigned, state
+
+
 def submit(manifest, raw, records, env, *, reconcile=False):
-    """Reserve a single submission before the network call. Never replay an ambiguous write."""
+    """Reserve one submission per skill. Readback never uses a token or repeats a POST."""
     m = manifest
-    owner, slug, version = m["publisher"], m["slug"], m["version"]
-    account_id, configured_id = env["SKILLHUB_ACCOUNT_ID"], env["SKILLHUB_ITEM_ID"]
-    check(re.fullmatch(r"[1-9][0-9]*", account_id) and account_id != "870785"
-          and (configured_id == "NEW" or re.fullmatch(r"[1-9][0-9]*", configured_id)),
-          "Configure the SkillHub account and item IDs")
-    identity = {"publisher": owner, "slug": slug, "account_id": account_id}
+    check_identity(m)
+    check(getattr(records, "skill", m["skill"]) == m["skill"], "Wrong registry for release")
+    slug, version = m["slug"], m["version"]
+    account_id = env.get("SKILLHUB_ACCOUNT_ID", "")
+    check(re.fullmatch(r"[1-9][0-9]*", account_id) and account_id != "870785",
+          "Configure the team SkillHub account ID")
+    identity = {"publisher": m["publisher"], "slug": slug, "account_id": account_id}
     marker = f"submissions/{version}.json"
     previous, record_sha = records.read(marker)
     binding, binding_sha = records.read("marketplace.json")
-    if binding:
-        check(all(binding.get(k) == v for k, v in identity.items()), "Store binding changed")
-        check(configured_id == str(binding["item_id"]) or
-              (configured_id == "NEW" and binding["first_version"] == version and previous),
-              "Pin the ID returned by the first submission before any further release")
-    else:
-        check(configured_id == "NEW", "No trusted SkillHub binding")
-    item_id = str(binding["item_id"]) if binding else configured_id
-    # The first release cannot contain the ID assigned after its initial submission.
-    first_receipt = binding and binding["first_version"] == version and previous and item_id.isdigit()
-    check((m["skill_id"] == "" and (configured_id == "NEW" or first_receipt))
-          or configured_id == str(m["skill_id"]), "Unexpected configured listing ID")
+    item_id, namespace = _destination(m, env, identity, binding, previous)
+    if binding and binding.get("last_verified_version"):
+        check(version_number(version) >= version_number(binding["last_verified_version"]),
+              "Refusing outdated SkillHub release")
     record = dict(identity, version=version, sha256=m["sha256"], commit=m["commit"], run=m["run_url"])
-    if previous:
+    recovering = bool(reconcile and previous and previous.get("state") in ("submitting", "unknown"))
+    if previous is not None:
         check(all(previous.get(k) == v for k, v in record.items()), "Conflicting previous submission")
-        if previous.get("item_id"):
-            check(str(previous["item_id"]) == item_id, "Receipt ID mismatch")
+        if recovering:
+            # A disrupted update can be proven from a previously verified binding
+            # and the public copy. An unknown first submission needs the publisher.
+            check(binding and binding.get("verified") is True and binding.get("pending_version") == version
+                  and binding.get("internal_slug") and str(previous.get("item_id", item_id)) == item_id,
+                  "Check the first submission or conflicting receipt with SkillHub")
+        else:
+            check(previous.get("state") in ("pending_review", "available")
+                  and str(previous.get("item_id")) == item_id, "Missing or conflicting submission receipt")
+    else:
+        check(not reconcile, "No previous submission")
 
-    # The publishing account signs in before SkillHub assigns its public
-    # namespace. Never infer one from the other or rewrite the signed manifest.
-    requested = env.get("SKILLHUB_NAMESPACE", owner)
-    auto = requested == "AUTO"
-    bound = (binding or {}).get("namespace", "")
-    if bound:
-        check(auto or requested == bound, "SkillHub namespace differs from receipt")
-    namespace = bound or ("" if auto else _namespace(requested))
-    if binding and "verified" in binding and not binding["verified"]:
-        check(first_receipt, "Reconcile first publication before submitting another version")
     observed = {"namespace": namespace} if namespace else {}
     latest = listing(m, item_id, account_id, namespace=namespace, observed=observed)
     if binding and binding.get("internal_slug") and latest is not None:
-        check(observed["internal_slug"] == binding["internal_slug"], "SkillHub internal slug changed")
+        check(observed.get("internal_slug") == binding["internal_slug"], "SkillHub internal slug changed")
     if latest == version:
         check(binding and previous and item_id.isdigit(), "Live untracked version requires manual reconciliation")
-        check(previous["state"] in ("pending_review", "available") and previous.get("item_id") == item_id,
-              "Require a matching submission receipt")
         check(observed.get("namespace"), "No verified namespace in public response")
-        if not binding.get("verified"):
-            records.write("marketplace.json", {**binding, **observed, "verified": True}, binding_sha)
+        # Clear the reservation last. If the second write fails, the next poll can
+        # recover from the durable receipt without issuing another submission.
         if previous["state"] != "available":
             records.write(marker, {**record, "item_id": item_id, "state": "available"}, record_sha)
+        verified = {**binding, **observed, "verified": True, "last_verified_version": version}
+        verified.pop("pending_version", None)
+        if verified != binding:
+            records.write("marketplace.json", verified, binding_sha)
         return "available", item_id
     if previous:
-        check(previous["state"] == "pending_review", "No safe automatic retry. Reconcile in SkillHub")
+        check(not recovering, "Unknown update is not publicly verifiable yet. Do not resubmit")
+        check(previous["state"] == "pending_review", "Published version is no longer visible")
         return "pending_review", item_id
-    check(not reconcile, "No previous submission")
-    check((latest is None) == (configured_id == "NEW"), "Cannot prove listing ownership")
+    check((latest is None) == (item_id == "NEW"), "Cannot prove listing ownership")
+    if binding and binding.get("last_verified_version"):
+        check(latest == binding["last_verified_version"], "The live listing changed outside this workflow")
     token = env.get("SKILLHUB_TOKEN", "")
     check(token and token.startswith("skh_"), "No dedicated SkillHub Token")
     account(token, m, account_id)
     with tempfile.TemporaryDirectory() as temp:
         cli, payload = preflight(raw, m, Path(temp))
-        # Durably reserve both the first binding and this version, without exposing credentials.
+        # Reserve the entire skill and then this exact version before calling the
+        # marketplace. A delayed job cannot overwrite another version's receipt.
         if not binding:
-            binding = dict(identity, first_version=version, item_id="NEW", namespace=namespace, verified=False)
-            binding_sha = records.write("marketplace.json", binding, None)
+            binding = dict(identity, skill=m["skill"], first_version=version, item_id="NEW",
+                           namespace=namespace, verified=False)
+        binding = {**binding, "pending_version": version}
+        binding_sha = records.write("marketplace.json", binding, binding_sha)
         record_sha = records.write(marker, {**record, "state": "submitting"}, record_sha)
         try:
             result = publish(cli, payload, m, token)
-            actual = str(result.get("skillId") or "")
-            check(re.fullmatch(r"[1-9][0-9]*", actual) and (configured_id == "NEW" or actual == configured_id),
-                  "Unexpected SkillHub receipt ID")
-            _match_ids(account_id, result.get("ownerId"), result.get("userId"),
-                       required=False, message="Unexpected receipt owner")
-            check(result.get("version", version) == version and result.get("publicSlug", slug) == slug,
-                  "Unexpected SkillHub receipt")
-            assigned = _coordinates(result, slug, namespace)
-            if configured_id == "NEW":
-                records.write("marketplace.json", {**binding, "item_id": actual, "namespace": assigned},
-                              binding_sha)
-            state = result.get("status")
-            if state in ("rejected", "failed"):
-                records.write(marker, {**record, "item_id": actual, "state": "rejected"}, record_sha)
-                raise Blocked("Rejected by SkillHub")
-            check(state in ("pending_review", "approved", "published", "active", "success"),
-                  "Unknown store response")
+            actual, assigned, state = _receipt(result, version, item_id, account_id, slug, namespace)
         except Exception:
-            # Don't mark a known rejection as an unknown result. A crash here leaves
-            # a reservation and requires reconciliation rather than another POST.
-            last, last_sha = records.read(marker)
-            if last and last_sha == record_sha and last["state"] == "submitting":
-                records.write(marker, {**record, "state": "unknown"}, last_sha)
+            # Keep pending_version. A timeout, malformed result or identity
+            # mismatch blocks future writes until the operator checks SkillHub.
+            records.write(marker, {**record, "state": "unknown"}, record_sha)
             raise
+        if item_id == "NEW":
+            binding = {**binding, "item_id": actual, "namespace": assigned}
+            binding_sha = records.write("marketplace.json", binding, binding_sha)
+        if state in ("rejected", "failed"):
+            records.write(marker, {**record, "item_id": actual, "state": "rejected"}, record_sha)
+            cleared = {key: value for key, value in binding.items() if key != "pending_version"}
+            records.write("marketplace.json", cleared, binding_sha)
+            raise Blocked("Rejected by SkillHub")
         records.write(marker, {**record, "item_id": actual, "state": "pending_review"}, record_sha)
     return "pending_review", actual
