@@ -1,0 +1,5 @@
+# All skills share this policy. Only the owner has the PR review exception.
+* @NateHuangHao @luoace
+/.github/ @NateHuangHao
+/scripts/ @NateHuangHao
+/skills/ @NateHuangHao @luoace

@@ -1,0 +1,26 @@
+name: Skill release tag
+run-name: Skill tag ${{ github.ref }}
+on:
+  push:
+    tags: ['*-v*']
+permissions:
+  contents: read
+
+jobs:
+  validate-tag:
+    if: github.ref_type == 'tag' && github.ref_protected && github.event.created && !github.event.deleted && !github.event.forced
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Validate the tagged directory and version without credentials
+        run: |
+          python3 -B - <<'PY'
+          import os
+          from scripts import artifacts as a
+          skill, version = a.parse_tag(os.environ["GITHUB_REF_NAME"])
+          cfg = a.metadata(a.files_at(os.environ["GITHUB_SHA"], skill))
+          a.check(cfg["skill"] == skill and cfg["version"] == version, "Invalid skill version")
+          PY

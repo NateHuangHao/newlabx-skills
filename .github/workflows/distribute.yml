@@ -1,0 +1,112 @@
+name: Distribute skill
+on:
+  workflow_run:
+    workflows: ['Skill release tag', 'Reconcile SkillHub reviews']
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      source_run:
+        description: Original successful tag run ID (withdraw also accepts the exact tag)
+        required: true
+        type: string
+      operation:
+        description: Recover the verified immutable release, without rebuilding
+        required: true
+        type: choice
+        options: [index, store, reconcile, withdraw]
+
+permissions:
+  actions: read
+  contents: read
+  pull-requests: read
+
+jobs:
+  resolve:
+    if: >-
+      github.ref == 'refs/heads/main' && github.ref_protected &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    outputs:
+      skill: ${{ steps.source.outputs.skill }}
+      tag: ${{ steps.source.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: source
+        name: Verify the tag run, actor, merge and CI on trusted main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ACTORS: ${{ vars.RELEASE_ACTORS }}
+          TRUSTED_REPOSITORY_ID: ${{ vars.TRUSTED_REPOSITORY_ID }}
+          TRUSTED_SKILLHUB_PUBLISHER: ${{ vars.TRUSTED_SKILLHUB_PUBLISHER }}
+          OPERATION: ${{ inputs.operation || 'publish' }}
+        run: python3 -B -m scripts.release resolve
+
+  distribute:
+    needs: resolve
+    permissions:
+      actions: read
+      contents: write
+      pull-requests: read
+    concurrency:
+      group: skill-distribution-${{ needs.resolve.outputs.skill }}
+      queue: max
+    uses: ./.github/workflows/release.yml
+    secrets:
+      INDEX_APP_PRIVATE_KEY: ${{ secrets.INDEX_APP_PRIVATE_KEY }}
+      IMMUTABILITY_READ_TOKEN: ${{ secrets.IMMUTABILITY_READ_TOKEN }}
+      SKILLHUB_TOKEN: ${{ secrets.SKILLHUB_TOKEN }}
+    with:
+      tag: ${{ needs.resolve.outputs.tag }}
+      operation: ${{ inputs.operation || 'publish' }}
+
+  queued:
+    if: >-
+      github.ref == 'refs/heads/main' && github.ref_protected &&
+      github.event_name == 'workflow_run' && github.event.workflow_run.event == 'schedule' &&
+      github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    outputs:
+      targets: ${{ steps.source.outputs.targets }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: source
+        name: Look for already authorized tags waiting on an earlier review
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TRUSTED_REPOSITORY_ID: ${{ vars.TRUSTED_REPOSITORY_ID }}
+          TRUSTED_SKILLHUB_PUBLISHER: ${{ vars.TRUSTED_SKILLHUB_PUBLISHER }}
+        run: python3 -B -m scripts.release continuations
+
+  resume:
+    needs: queued
+    if: needs.queued.outputs.targets != '[]'
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        include: ${{ fromJSON(needs.queued.outputs.targets) }}
+    permissions:
+      actions: read
+      contents: write
+      pull-requests: read
+    concurrency:
+      group: skill-distribution-${{ matrix.skill }}
+      queue: max
+    uses: ./.github/workflows/release.yml
+    secrets:
+      INDEX_APP_PRIVATE_KEY: ${{ secrets.INDEX_APP_PRIVATE_KEY }}
+      IMMUTABILITY_READ_TOKEN: ${{ secrets.IMMUTABILITY_READ_TOKEN }}
+      SKILLHUB_TOKEN: ${{ secrets.SKILLHUB_TOKEN }}
+    with:
+      tag: ${{ matrix.tag }}
+      operation: resume
+      source_run: ${{ matrix.source_run }}

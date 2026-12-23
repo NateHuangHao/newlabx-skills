@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "skill": "newlabx-static-hosting",
+  "version": "1.1.0",
+  "repository": "NateHuangHao/newlabx-skills",
+  "repository_id": "1508031368",
+  "publisher": "user_e80c6639",
+  "slug": "newlabx-static-hosting-team",
+  "skill_id": "",
+  "update_url": "https://raw.githubusercontent.com/NateHuangHao/newlabx-skills/release-index/newlabx-static-hosting/update.json"
+}

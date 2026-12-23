@@ -1,0 +1,12 @@
+__pycache__/
+.ruff_cache/
+*.py[cod]
+.env
+.env.*
+.venv/
+*.zip
+release-bundle/
+.skills_store_lock.json
+_meta.json
+credentials.json
+.DS_Store
