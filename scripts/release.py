@@ -37,6 +37,7 @@ WORK = Path("release-bundle")
 def run(*cmd, env=None, cwd=None):
     child = os.environ.copy() if env is None else env.copy()
     child.pop("SKILLHUB_TOKEN", None)
+    child.pop("INDEX_WRITE_TOKEN", None)
     p = subprocess.run(cmd, check=False, cwd=cwd, env=child, timeout=100, capture_output=True,
                        stdin=subprocess.DEVNULL)
     check(p.returncode == 0, "Command failed: " + " ".join(str(c) for c in cmd[:2]))
@@ -44,9 +45,15 @@ def run(*cmd, env=None, cwd=None):
 
 
 def github(cfg, endpoint, *, body=None, optional=False):
+    # Only the protected index path may use the short-lived GitHub App token.
+    token = os.environ.get("GH_TOKEN")
+    if body is not None:
+        token = os.environ.get("INDEX_WRITE_TOKEN")
+        check(endpoint.startswith(f"/contents/{SKILL}/") and ".." not in endpoint
+              and body.get("branch") == BRANCH and token, "Missing or invalid scoped index writer")
     req = urllib.request.Request(
         "https://api.github.com/repos/" + cfg["repository"] + endpoint,
-        headers={"Authorization": "Bearer " + os.environ["GH_TOKEN"],
+        headers={"Authorization": "Bearer " + token,
                  "Accept": "application/vnd.github+json", "Content-Type": "application/json"},
         method="PUT" if body is not None else "GET", data=encoded(body) if body else None)
     try:

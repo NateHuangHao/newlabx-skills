@@ -6,11 +6,19 @@
 | --- | --- |
 | ACE 原版 | [SkillHub 原条目](https://skillhub.cn/skills/user_3488f6a4/newlabx-static-hosting)，`@user_3488f6a4/newlabx-static-hosting`，1.0.0 |
 | 团队正式版本 | [NateHuangHao/newlabx-skills](https://github.com/NateHuangHao/newlabx-skills)，仓库 ID `1508031368`，只认[本技能的稳定索引](https://raw.githubusercontent.com/NateHuangHao/newlabx-skills/release-index/newlabx-static-hosting/update.json)及对应的 [GitHub Release](https://github.com/NateHuangHao/newlabx-skills/releases) |
-| 团队商店条目 | 预留 [@user_e80c6639/newlabx-static-hosting-team](https://skillhub.cn/skills/user_e80c6639/newlabx-static-hosting-team)，编写时尚未上架。首次迁移使用团队 GitHub 发布包 |
+| 团队商店条目 | 打开[团队商店绑定记录](https://raw.githubusercontent.com/NateHuangHao/newlabx-skills/release-index/newlabx-static-hosting/marketplace.json)，按下文核对。首次迁移使用已验证的团队 GitHub 发布包 |
 
 旧版没有 `update` 命令，也不会收到团队版的提醒。绑定 GitHub 账号不会自动切换发布者。**如果稳定索引打不开、显示撤回、还没有可核验的正式版，或仓库身份发生变化，请先用原版。**
 
 以下以 PowerShell 为例。CLI 使用 Python 3.9+，在 macOS 和 Linux 可用 `python3`，将变量替换为本机的真实路径。执行安装操作时将工作目录切到所有技能目录之外，关闭其他安装或升级进程。
+
+## 如何找到团队商店条目
+
+发布账号为 `user_e80c6639`，公开技能名为 `newlabx-static-hosting-team`。账号名与平台分配的命名空间可能不同。首次审核期间，绑定记录可能尚未生成或显示 `verified=false`。此时不要猜测商店链接、安装同名技能或修改现有安装。
+
+1. 核对上表中的绑定记录。只有 `verified=true`、`publisher` 与 `slug` 匹配、`account_id` 和 `item_id` 都是正整数时才继续。读取 `namespace` 作为商店公开名称。内部下载名 `internal_slug` 仅用于校验。
+2. 在 SkillHub 查找 `@<namespace>/newlabx-static-hosting-team`。将 `<namespace>` 替换为记录中的真实值。核对发布者及版本。若无法找到或身份不符，保留原安装。
+3. 确认本次版本的 `submissions/<版本>.json` 状态为 `available`，条目 ID 和摘要与对应的正式版一致。旧用户如需迁移仍需单独同意换源。通过 GitHub 直接安装的用户可以独立检查稳定版。
 
 ## 找到正在使用的那一份
 

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -73,30 +74,54 @@ def _store(base):
     return data
 
 
-def _verify_owner(record, metadata, selected, canonical):
+def _team_key(base, selected, c):
+    """Resolve an allocated store name using only the protected release index."""
+    default = f"@{c['publisher']}/{c['slug']}"
+    for key, record in _store(base)["skills"].items():
+        require(isinstance(record, dict))
+        if (base / (record.get("installDir") or record.get("targetDir") or key)).resolve() != selected:
+            continue
+        namespace = record.get("namespace", {})
+        require(isinstance(namespace, dict))
+        # Legacy records may already contain numeric owner IDs. A different
+        # namespace or internal slug always needs an independently verified binding.
+        has_id = any(field in row for row in (record, namespace) for field in ("ownerId", "userId"))
+        if (key == default and record.get("internalSlug", c["slug"]) == c["slug"]
+                and (has_id or not (selected / "_meta.json").exists())):
+            return default, None
+        proof = releases.as_dict(releases.fetch(c["update_url"].rsplit("/", 1)[0] + "/marketplace.json"))
+        handle = proof.get("namespace", c["publisher"])
+        internal = proof.get("internal_slug", c["slug"])
+        require(proof.get("publisher") == c["publisher"] and proof.get("slug") == c["slug"]
+                and (("namespace" not in proof and "verified" not in proof) or proof.get("verified") is True)
+                and ("namespace" in proof or internal == c["slug"])
+                and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{1,79}", handle)
+                and handle.lower() not in ("auto", "user_3488f6a4")
+                and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,199}", internal) and internal != SKILL
+                and all(re.fullmatch(r"[1-9][0-9]*", str(proof.get(k))) for k in ("account_id", "item_id"))
+                and key == f"@{handle}/{c['slug']}",
+                "无法从团队发布记录核实商店命名空间，已保留原安装。")
+        return key, proof
+    return default, None
+
+
+def _verify_owner(record, metadata, selected, canonical, proof):
     """Check available numeric identities separately from the display slug."""
     namespace = record.get("namespace", {})
-    ids = {str(data[field]) for data in (namespace, record) for field in ("ownerId", "userId")
-           if field in data}
+    ids = {str(data[field]) for data in (namespace, record) for field in ("ownerId", "userId") if field in data}
     if canonical == LEGACY:
         ids.add(LEGACY_OWNER_ID)
     elif metadata is not None:
         require(record.get("source") == "community", "缺少技能商店的安装记录，已保留原安装。")
-        # SkillHub CLI 2026.8.5 stores handles in the lockfile and only puts
-        # ownerId in _meta.json. Match it to the first protected store receipt.
-        if not ids:
-            c = releases.trust(selected)
-            url = c["update_url"].rsplit("/", 1)[0] + "/marketplace.json"
-            proof = releases.as_dict(releases.fetch(url))
-            item = str(proof.get("item_id", ""))
-            require(proof.get("publisher") == c["publisher"] and proof.get("slug") == c["slug"]
-                    and item.isascii() and item.isdecimal() and int(item) > 0
-                    and all(not val or str(val) == item for val in
-                            (c["skill_id"], record.get("skillId"), metadata.get("skillId"), namespace.get("skillId"))),
-                    "无法从团队发布记录核实技能条目，已保留原安装。")
-            ids.add(str(proof.get("account_id")))
+        require(ids or proof, "商店记录缺少发布者编号。")
+    if proof:
+        ids.add(str(proof.get("account_id")))
+        require(record.get("source") == "github-release" or metadata is not None,
+                "商店安装缺少元数据，请先核对安装目录。")
     if metadata is not None:
         ids.add(str(metadata.get("ownerId")))
+        if "userId" in metadata:
+            ids.add(str(metadata["userId"]))
     require(len(ids) <= 1 and all(value.isascii() and value.isdecimal() and int(value) > 0 for value in ids)
             and (canonical == LEGACY or LEGACY_OWNER_ID not in ids),
             "发布者编号与商店记录不一致，已保留原安装。")
@@ -105,17 +130,24 @@ def _verify_owner(record, metadata, selected, canonical):
         item_ids = {str(row["skillId"]) for row in (metadata or {}, record, namespace) if "skillId" in row}
         if expected:
             item_ids.add(str(expected))
-        require(len(item_ids) <= 1 and all(value.isascii() and value.isdecimal() for value in item_ids),
+        if proof:
+            item_ids.add(str(proof.get("item_id")))
+        require(len(item_ids) <= 1 and all(value.isascii() and value.isdecimal() and int(value) > 0
+                                           for value in item_ids),
                 "技能条目编号与发布配置不一致，已保留原安装。")
 
 
-def _entry(base, selected, canonical, expected):
+def _entry(base, selected, canonical, expected, proof=None):
     """Resolve the exact key installed by SkillHub, never use fuzzy slug matches."""
     owner, slug = canonical[1:].split("/")
+    internal = (proof or {}).get("internal_slug", slug)
+    require(selected.parent == base or selected.parent.name == "@" + owner)
+    require(selected.name in {SKILL, slug, internal})
     path = selected / "_meta.json"
     metadata = releases.read_json(path) if path.exists() else None
     if metadata is not None:
-        require(metadata.get("slug") == slug and metadata.get("version") == expected,
+        require(metadata.get("slug") in (slug, internal) and metadata.get("version") == expected
+                and metadata.get("publicSlug", slug) == slug and metadata.get("internalSlug", internal) == internal,
                 "技能商店元数据与所选技能不一致，拒绝替换。")
     found = []
     for key, item in _store(base)["skills"].items():
@@ -127,18 +159,20 @@ def _entry(base, selected, canonical, expected):
             namespace = item.get("namespace", {})
             require(key == canonical and item.get("version") == expected
                     and item.get("source") in ("community", "github-release")
-                    and item.get("publicSlug", slug) == slug and item.get("internalSlug", slug) == slug
+                    and item.get("publicSlug", slug) == slug and item.get("internalSlug", slug) == internal
                     and isinstance(namespace, dict) and namespace.get("handle", owner) == owner
                     and namespace.get("canonicalName", canonical) == canonical
                     and namespace.get("publicSlug", slug) == slug
+                    and namespace.get("internalSlug", internal) == internal
                     and (selected.parent.name == "@" + owner or
                          (namespace.get("handle") == owner and namespace.get("canonicalName") == canonical)),
                     "安装来源或版本不一致，已保留原安装。")
             found.append(item)
     require(len(found) <= 1)
     record = found[0] if found else None
+    require(not proof or record is not None)
     if metadata is not None or record is not None:
-        _verify_owner(record or {}, metadata, selected, canonical)
+        _verify_owner(record or {}, metadata, selected, canonical, proof)
     return record
 
 
@@ -169,9 +203,26 @@ def _rollback(base, old, state, journal, c):
     require(journal["old"] == str(old) and journal["status"] in ("replacing", "installed"))
     dest = Path(journal["path"])
     migration = journal["key"] == LEGACY
-    key = LEGACY if migration else f"@{c['publisher']}/{c['slug']}"
-    require(journal["repository"] == releases.source(c) and journal["key"] == key)
-    require(old.name in ({SKILL} if migration else {SKILL, c["slug"]}))
+    key = journal["key"]
+    require(journal["repository"] == releases.source(c))
+    names = {SKILL}
+    if not migration:
+        names.add(c["slug"])
+        require(re.fullmatch(r"@[\w-]{2,80}/" + re.escape(c["slug"]), key, re.ASCII)
+                and key.split("/")[0].lower() != "@user_3488f6a4")
+        # Rollback must work offline. Bind the saved key to the exact original
+        # record and path rather than fetching today's store namespace.
+        before = journal["before"]
+        if before:
+            namespace = before.get("namespace", {})
+            handle = key[1:].split("/")[0]
+            require((base / (before.get("installDir") or before.get("targetDir") or key)).resolve() == old
+                    and namespace.get("canonicalName", key) == key and namespace.get("handle", handle) == handle
+                    and (old.parent.name == "@" + handle or namespace.get("canonicalName") == key))
+            names.add(before.get("internalSlug", c["slug"]))
+        else:
+            require(key == f"@{c['publisher']}/{c['slug']}")
+    require(old.name in names)
     require(old.parent == base or old.parent.name == key.split("/")[0])
     require(_location(dest) == base and dest == (base / c["slug"] if migration else old))
     tx = journal["transaction"]
@@ -272,9 +323,8 @@ def manage(root, current, args):
     if args.verify:
         require(root == old, "请从已选安装的 CLI 执行版本核对。")
         c = _check_cli(old, current)
-        key = f"@{c['publisher']}/{c['slug']}"
-        require(old.name in {SKILL, c["slug"]} and (old.parent == base or old.parent.name == "@" + c["publisher"]))
-        entry = _entry(base, old, key, current)
+        key, proof = _team_key(base, old, c)
+        entry = _entry(base, old, key, current, proof)
         return {"path": str(old), "source": releases.source(c), "cli_version": current,
                 "store_entry": key if entry else None,
                 "host": "请核对客户端当前加载的入口与上述路径一致。"}
@@ -289,9 +339,8 @@ def manage(root, current, args):
         with locked(state.parent):
             return _rollback(base, old, state, releases.read_json(record), c)
     migration = args.migrate is not None
-    key = LEGACY if migration else f"@{c['publisher']}/{c['slug']}"
-    require(old.name in ({SKILL} if migration else {SKILL, c["slug"]}))
-    require(old.parent == base or old.parent.name == key.split("/")[0])
+    if migration:
+        require(old.name == SKILL and (old.parent == base or old.parent.name == LEGACY.split("/")[0]))
     dest = base / c["slug"] if migration else old
     require(dest.resolve() == dest and not dest.is_symlink())
     if migration:
@@ -311,16 +360,21 @@ def manage(root, current, args):
         if migration:
             require(_files(old) == LEGACY_FILES, "旧安装无法识别或文件已修改，已停止。")
         previous = "1.0.0" if migration else current
-        entry = _entry(base, old, key, previous)
+        key, proof = (LEGACY, None) if migration else _team_key(base, old, c)
+        entry = _entry(base, old, key, previous, proof)
         if migration:
-            require(not (base / ("@" + c["publisher"]) / c["slug"]).exists(),
+            require(not any(base.glob("@*/" + c["slug"]))
+                    and not any(k.endswith("/" + c["slug"]) or row.get("publicSlug") == c["slug"]
+                                for k, row in _store(base)["skills"].items()),
                     "发现另一份团队安装，请先核对安装目录。")
         item = releases.lookup(c)
+        if proof and item["skill_id"]:
+            require(str(item["skill_id"]) == str(proof["item_id"]), "新版条目编号与商店回执不一致。")
         if releases.version(item["version"]) <= releases.version(previous):
             return {"status": "up_to_date", "version": previous}
         if not args.yes:
             return {"status": "confirmation_required", "from": key if entry else f"local {previous}",
-                    "to": releases.source(c), "publisher": f"@{c['publisher']}/{c['slug']}",
+                    "to": releases.source(c), "publisher": key if entry and not migration else c["publisher"],
                     "target_version": item["version"], "old_path": str(old), "target_path": str(dest),
                     "rollback": "update --rollback 原绝对路径 --yes", "requires_source_consent": migration}
         if migration:

@@ -319,6 +319,119 @@ class ReleaseTests(unittest.TestCase):
             publish.assert_not_called()
             self.assertFalse(self.records.writes)
 
+    def test_app_token_is_scoped_to_index_writes(self):
+        cfg = self.cfg
+        with patch.dict(os.environ, {"GH_TOKEN": "read-fixture", "INDEX_WRITE_TOKEN": "app-fixture",
+                                     "SKILLHUB_TOKEN": "store-fixture"}), \
+                patch.object(release.urllib.request, "build_opener") as builder:
+            opener = builder.return_value.open
+            opener.return_value.__enter__.return_value.read.return_value = b"{}"
+            release.github(cfg, "/branches/main")
+            self.assertEqual(opener.call_args.args[0].get_header("Authorization"), "Bearer read-fixture")
+            path = f"/contents/{art.SKILL}/marketplace.json"
+            release.github(cfg, path, body={"branch": art.BRANCH})
+            self.assertEqual(opener.call_args.args[0].get_header("Authorization"), "Bearer app-fixture")
+            for endpoint, branch in ((path, "main"), ("/releases", art.BRANCH)):
+                with self.assertRaises(art.Blocked):
+                    release.github(cfg, endpoint, body={"branch": branch})
+            with patch.object(release.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout=b"")) as run:
+                release.run("gh", "release", "list")
+                self.assertNotIn("INDEX_WRITE_TOKEN", run.call_args.kwargs["env"])
+                self.assertNotIn("SKILLHUB_TOKEN", run.call_args.kwargs["env"])
+            del os.environ["INDEX_WRITE_TOKEN"]
+            with self.assertRaises(art.Blocked):
+                release.github(cfg, path, body={"branch": art.BRANCH})
+            self.assertEqual(opener.call_count, 2)
+
+    def _bound_update(self):
+        files = {**self.files, "config.json": art.encoded(dict(self.cfg, skill_id="123"))}
+        raw = art.pack(files)
+        manifest = art.build_manifest(files, raw, self.commit, self.m["published_at"],
+                                      self.m["release_notes"], self.m["run_url"])
+        detail = {"skill": {"slug": manifest["slug"]}, "owner": {"handle": manifest["publisher"]},
+                  "namespace": {"canonicalName": self.env["TRUSTED_SKILLHUB_REF"]},
+                  "latestVersion": {"version": "1.0.0"}}
+        binding = {"publisher": manifest["publisher"], "slug": manifest["slug"],
+                   "account_id": "10", "first_version": "1.0.0", "item_id": "123"}
+        self.records.write("marketplace.json", binding, None)
+        self.records.writes.clear()
+        return files, raw, manifest, detail, dict(self.env, SKILLHUB_ITEM_ID="123")
+
+    def test_bound_update_unproven_live_id_stops_before_auth_and_reservation(self):
+        _, raw, m, detail, env = self._bound_update()
+        for fields, outer in [
+            ({}, {}), ({"id": None}, {}), ({"id": ""}, {}), ({"skillId": 999}, {}),
+            ({"skillId": 123, "id": 999}, {}), ({"id": 123}, {"skillId": 999}),
+            ({"skillId": 123}, {"id": 999}), ({"id": 123}, {"ownerId": 11}),
+        ]:
+            response = {**detail, "skill": {**detail["skill"], **fields}, **outer}
+            with (self.subTest(fields=fields, outer=outer),
+                  patch.object(hub, "fetch", return_value=art.encoded(response)) as fetch,
+                  patch.object(hub, "cli_files") as cli,
+                  patch.object(hub.subprocess, "run") as run):
+                with self.assertRaises(art.Blocked):
+                    hub.submit(m, raw, self.records, env)
+                fetch.assert_called_once_with(
+                    f"{hub.HOST}/api/v1/skills/{m['slug']}?namespace=sample", optional=True)
+                cli.assert_not_called()
+                run.assert_not_called()
+                self.assertFalse(self.records.writes)
+
+    def test_bound_update_through_preflight_receipt_and_verified_current_readback(self):
+        files, raw, m, detail, env = self._bound_update()
+        older = {**detail, "skill": {**detail["skill"], "skillId": 123, "id": "123"},
+                 "skillId": "123", "ownerId": "10"}
+        identity = {"user": {"handle": "sample", "id": 10, "userId": "10"}}
+        marker = f"submissions/{m['version']}.json"
+
+        def run(argv, **options):
+            payload = Path(argv[argv.index("publish") + 1])
+            self.assertEqual(art.skill_files(payload), files)
+            if "--dry-run" in argv:
+                self.assertNotIn("SKILLHUB_TOKEN", options["env"])
+                result = {"dryRun": True, "slug": m["slug"], "version": m["version"]}
+            else:
+                self.assertEqual(options["env"]["SKILLHUB_TOKEN"], env["SKILLHUB_TOKEN"])
+                self.assertEqual(self.records.read(marker)[0]["state"], "submitting")
+                result = {"skillId": 123, "status": "approved"}
+            return SimpleNamespace(returncode=0, stdout=art.encoded(result))
+
+        with (patch.object(hub, "fetch", side_effect=[art.encoded(older), art.encoded(identity)]),
+              patch.object(hub, "cli_files", side_effect=lambda root: root / "cli.py"),
+              patch.object(hub.subprocess, "run", side_effect=run) as cli):
+            self.assertEqual(hub.submit(m, raw, self.records, env), ("pending_review", "123"))
+            self.assertEqual(cli.call_count, 2)
+        current = {**detail, "latestVersion": {"version": m["version"]}}
+        meta = {"slug": m["slug"], "version": m["version"], "ownerId": 10}
+        for case in ("conflicting-public-ids", "wrong-package-id", "no-public-id"):
+            listing, metadata = current, meta
+            if case == "conflicting-public-ids":
+                listing = {**current, "skillId": 999, "skill": {**detail["skill"], "id": 123}}
+            if case == "wrong-package-id":
+                metadata = dict(meta, skillId=999)
+            package = art.pack({**files, "_meta.json": art.encoded(metadata)})
+            with (self.subTest(case=case),
+                  patch.object(hub, "fetch", side_effect=[art.encoded(listing), package]),
+                  patch.object(hub.subprocess, "run") as cli):
+                if case == "no-public-id":
+                    self.assertEqual(hub.submit(m, raw, self.records, env, reconcile=True), ("available", "123"))
+                else:
+                    with self.assertRaises(art.Blocked):
+                        hub.submit(m, raw, self.records, env, reconcile=True)
+                    self.assertEqual(self.records.read(marker)[0]["state"], "pending_review")
+                cli.assert_not_called()
+
+    def test_conflicting_account_aliases_stop_before_submit(self):
+        _, raw, m, detail, env = self._bound_update()
+        older = {**detail, "skillId": 123}
+        identity = {"user": {"handle": "sample", "id": 10, "userId": 11}}
+        with (patch.object(hub, "fetch", side_effect=[art.encoded(older), art.encoded(identity)]),
+              patch.object(hub, "cli_files") as cli):
+            with self.assertRaises(art.Blocked):
+                hub.submit(m, raw, self.records, env)
+            cli.assert_not_called()
+        self.assertFalse(self.records.writes)
+
     def test_skillhub_rate_limit_and_expired_token_do_not_leak_or_submit(self):
         for code in (401, 403, 429, 503):
             with self.subTest(code=code), patch.object(hub, "listing", return_value=None), \

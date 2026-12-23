@@ -2,7 +2,16 @@
 
 [静态网页托管团队版](skills/newlabx-static-hosting/SKILL.md) 提供单文件上传、网站目录增量发布、查询、预览链接和删除命令。运行环境为 Python 3.9 或更高版本。
 
-**发布状态**　1.1.0 为首个团队候选版。正式安装前请查看[技能专属版本索引](https://raw.githubusercontent.com/NateHuangHao/newlabx-skills/release-index/newlabx-static-hosting/update.json)和 [GitHub Releases](https://github.com/NateHuangHao/newlabx-skills/releases)。索引未建立、版本被撤回或无法核验时，请保留原安装。SkillHub 计划使用 `@user_e80c6639/newlabx-static-hosting-team`，待平台审核并核对下载内容后才能确认上架。
+**发布状态**　1.1.0 为首个团队候选版。正式安装前请查看[技能专属版本索引](https://raw.githubusercontent.com/NateHuangHao/newlabx-skills/release-index/newlabx-static-hosting/update.json)和 [GitHub Releases](https://github.com/NateHuangHao/newlabx-skills/releases)。索引未建立、版本被撤回或无法核验时，请保留原安装。SkillHub 会在首次发布后分配公开命名空间。请按[迁移指南](MIGRATION.md)核对已验证的商店地址，未上架时请保留原版。
+
+## 在同一个仓库维护多个技能
+
+每个技能在 `skills/<技能名>/` 下独立维护。当前已接入发布流程的只有 `skills/newlabx-static-hosting/`。以后新增技能可以复用仓库、评审流程和通用工具，各自决定发布时间与版本号。
+
+1. 为新技能创建单独的目录和 `SKILL.md`，把运行脚本及资源放在该目录内。测试放在仓库的 `tests/` 下，避免把开发工具和其他技能一起打包。
+2. 通过 PR 登记技能目录、负责人、许可及测试命令。配置该技能的文件白名单、打包入口和独立工作流触发条件。当前 `scripts/artifacts.py` 及 `release.yml` 只处理静态托管。
+3. 每个技能用自己的 `<技能名>-v<版本>` 标签、发布并发组和受保护的标签规则。版本索引写入 `release-index` 分支的 `<技能名>/update.json`。客户端只读取本技能的索引，避免被仓库里另一个技能的最新版本影响。
+4. 每个技能分别核对发布账号、公开技能名、条目 ID 和命名空间，使用单独的受保护环境或独立变量作用域。在各自的索引目录保存 `marketplace.json` 与 `submissions/`。不要覆盖现有技能的条目或共用其首发回执。
 
 ## 已有用户
 

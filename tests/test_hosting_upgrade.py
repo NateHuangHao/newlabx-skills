@@ -296,6 +296,114 @@ class ReleaseTests(unittest.TestCase):
         self.action("--install", "--yes", expect=1)
         self.assertEqual(src.trust(self.root)["version"], CURRENT)
 
+    def allocated_store(self, *, flat=False, internal=TEAM):
+        handle = "indiv-fixture"
+        key = f"@{handle}/{TEAM}"
+        target = self.base / internal if flat else self.base / ("@" + handle) / internal
+        target.parent.mkdir(exist_ok=True)
+        if target != self.root:
+            self.root.rename(target)
+            self.patch(upd, "ROOT", target)
+        # The first immutable bundle predates assignment of both IDs and the public namespace.
+        first = {**package(CURRENT), "config.json": json.dumps(dict(cfg(), skill_id="")).encode()}
+        populate(target, first)
+        prev, raw = fixture(CURRENT, first)
+        prev["skill_id"] = ""
+        self.registry[src.release_base(cfg(), CURRENT) + "/release.json"] = prev
+        self.registry[prev["zip_url"]] = raw
+        binding = {"publisher": "unit-team", "slug": TEAM, "account_id": "4421", "item_id": "437",
+                   "namespace": handle, "verified": True}
+        if internal != TEAM:
+            binding["internal_slug"] = internal
+        url = cfg()["update_url"].rsplit("/", 1)[0] + "/marketplace.json"
+        self.registry[url] = binding
+        row = {"source": "community", "version": CURRENT, "installDir": str(target),
+               "namespace": {"handle": handle, "canonicalName": key, "publicSlug": TEAM},
+               "internalSlug": internal, "publicSlug": TEAM}
+        upd.write_json(self.base / install.LOCKFILE, {"skills": {key: row}})
+        upd.write_json(target / "_meta.json", {"slug": internal, "version": CURRENT, "ownerId": 4421})
+        return key, target, url, binding
+
+    def test_post_publish_namespace_survives_second_upgrade_and_offline_rollback(self):
+        key, path, url, binding = self.allocated_store(internal="skill_4421.team")
+        self.assertEqual(self.action("--verify", path)["store_entry"], key)
+        self.assertEqual(self.action("--install")["publisher"], key)
+        self.assertEqual(self.action("--install", "--yes")["version"], NEXT)
+        self.assertEqual(src.trust(path)["publisher"], "unit-team")
+        self.assertFalse((path / "_meta.json").exists())
+        first_update = install._store(self.base)
+        self.assertEqual(first_update["skills"][key]["source"], "github-release")
+        latest, raw = fixture("1.3.0", package("1.3.0"))
+        self.registry[cfg()["update_url"]] = latest
+        self.registry[src.release_base(cfg(), "1.3.0") + "/release.json"] = latest
+        self.registry[latest["zip_url"]] = raw
+        self.registry[url] = dict(binding, namespace="indiv-unrelated")
+        self.action("--install", "--yes", expect=1)
+        self.registry[url] = binding
+        self.assertEqual(self.action("--install", "--yes")["version"], "1.3.0")
+        self.requests.reset_mock()
+        self.requests.side_effect = TimeoutError()
+        self.assertEqual(self.action("--rollback", path, "--yes")["status"], "restored")
+        self.requests.assert_not_called()
+        self.assertEqual(install._store(self.base), first_update)
+        self.assertEqual(src.trust(path)["version"], NEXT)
+
+    def test_allocated_flat_install_requires_verified_binding_and_matching_identifiers(self):
+        key, path, url, binding = self.allocated_store(flat=True)
+        original = install._store(self.base)
+        lock = self.base / install.LOCKFILE
+        for field, bad in (("namespace", None), ("namespace", "auto"), ("verified", None), ("verified", 1),
+                           ("verified", False), ("account_id", 0), ("account_id", "870785"),
+                           ("publisher", "indiv-fixture"), ("slug", "other"), ("internal_slug", "unrelated"),
+                           ("item_id", "NEW"), ("item_id", "438")):
+            with self.subTest(field=field, value=bad):
+                self.registry[url] = {**binding, field: bad}
+                if bad is None:
+                    del self.registry[url][field]
+                self.action("--install", "--yes", expect=1)
+                self.assertEqual(install._store(self.base), original)
+                self.assertEqual(src.trust(path)["version"], CURRENT)
+        self.registry[url] = binding
+        row = original["skills"][key]
+        for field, bad in (("ownerId", 987), ("skillId", 654), ("internalSlug", "other"),
+                           ("namespace", dict(row["namespace"], handle="unit-team"))):
+            with self.subTest(field=field):
+                upd.write_json(lock, {"skills": {key: {**row, field: bad}}})
+                self.action("--install", "--yes", expect=1)
+        self.verifier.assert_not_called()
+        upd.write_json(lock, original)
+        self.assertEqual(self.action("--install", "--yes")["status"], "installed")
+        self.requests.side_effect = TimeoutError()
+        self.action("--rollback", path, "--yes")
+        self.assertEqual(install._store(self.base), original)
+        self.assertTrue((path / "_meta.json").exists())
+
+    def test_allocated_store_accepts_only_bound_internal_or_public_metadata_slug(self):
+        key, path, _, _ = self.allocated_store(internal="team_437")
+        meta = src.read_json(path / "_meta.json")
+        for bad in ({"slug": "stranger"}, {"ownerId": 42}, {"skillId": "999"}, {"internalSlug": "wrong"}):
+            with self.subTest(bad=bad):
+                upd.write_json(path / "_meta.json", {**meta, **bad})
+                self.action("--verify", path, expect=1)
+        upd.write_json(path / "_meta.json", dict(meta, slug=TEAM))
+        self.assertEqual(self.action("--verify", path)["store_entry"], key)
+
+    def test_legacy_migration_detects_allocated_team_copy_without_fetching_store(self):
+        old, base = self.old(".workbuddy")
+        duplicate = base / "@indiv-fixture" / TEAM
+        duplicate.mkdir(parents=True)
+        self.action(*self.migrate(old), expect=1)
+        duplicate.rmdir()
+        data = install._store(base)
+        data["skills"]["@indiv-fixture/" + TEAM] = {"installDir": "team_437", "publicSlug": TEAM}
+        upd.write_json(base / install.LOCKFILE, data)
+        self.action(*self.migrate(old), expect=1)
+        self.requests.assert_not_called()
+        del data["skills"]["@indiv-fixture/" + TEAM]
+        upd.write_json(base / install.LOCKFILE, data)
+        self.assertEqual(self.action(*self.migrate(old))["status"], "installed")
+        self.assertFalse(any(call.args[0].endswith("/marketplace.json") for call in self.requests.call_args_list))
+
     def old(self, host, from_store=True):
         # Isolated known legacy fixture. The real 1.0.0 snapshot stays in Gitee.
         base = self.home / host / "skills"
