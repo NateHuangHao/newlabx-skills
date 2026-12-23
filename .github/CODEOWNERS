@@ -1,0 +1,6 @@
+# Require independent review before enabling releases.
+* @NateHuangHao
+/.github/ @NateHuangHao
+/scripts/ @NateHuangHao
+/skills/newlabx-static-hosting/config.json @NateHuangHao
+/skills/newlabx-static-hosting/scripts/ @NateHuangHao

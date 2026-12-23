@@ -1,0 +1,110 @@
+name: Static hosting distribution
+on:
+  push:
+    tags:
+      - newlabx-static-hosting-v*
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Run against an existing protected release tag, without rebuilding
+        required: true
+        type: choice
+        options: [index, store, reconcile, withdraw]
+
+# Serialize mutations per skill. The remote registry also compares versions and blob SHAs.
+concurrency:
+  group: release-newlabx-static-hosting
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+env:
+  RELEASE_ACTORS: ${{ vars.RELEASE_ACTORS }}
+  TRUSTED_REPOSITORY_ID: ${{ vars.TRUSTED_REPOSITORY_ID }}
+  TRUSTED_SKILLHUB_REF: ${{ vars.TRUSTED_SKILLHUB_REF }}
+
+jobs:
+  check:
+    if: github.ref_type == 'tag' && github.ref_protected && github.event.deleted != true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify tag, repository, actors and ancestry
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B -m scripts.release guard
+      - name: Run isolated tests
+        if: github.event_name == 'push'
+        run: python3 -B -m unittest discover -s tests -p 'test_*.py' -v
+      - name: Build one ZIP, validate CLI and dry-run marketplace
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B -m scripts.release package
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'push'
+        with:
+          name: verified-payload
+          path: release-bundle/
+          if-no-files-found: error
+          retention-days: 7
+
+  github:
+    needs: check
+    if: github.event_name == 'push' || inputs.operation == 'index' || inputs.operation == 'withdraw'
+    environment: github-release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: github.event_name == 'push'
+        with:
+          name: verified-payload
+          path: release-bundle/
+      - name: Confirm immutable releases are enabled before publication
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ secrets.IMMUTABILITY_READ_TOKEN }}
+        run: |
+          test -n "$GH_TOKEN"
+          gh api "repos/$GITHUB_REPOSITORY/immutable-releases" | jq -e '.enabled == true' >/dev/null
+      - name: Verify immutable release and update the skill's recommendation
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OPERATION: ${{ inputs.operation || 'publish' }}
+        run: python3 -B -m scripts.release "$OPERATION"
+
+  marketplace:
+    needs: [check, github]
+    if: >-
+      !cancelled() && needs.check.result == 'success' &&
+      ((github.event_name == 'push' && needs.github.result == 'success') ||
+       (github.event_name == 'workflow_dispatch' && (inputs.operation == 'store' || inputs.operation == 'reconcile')))
+    environment: skillhub-release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify official bytes and reconcile or submit this version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SKILLHUB_ACCOUNT_ID: ${{ vars.SKILLHUB_ACCOUNT_ID }}
+          SKILLHUB_ITEM_ID: ${{ vars.SKILLHUB_ITEM_ID }}
+          SKILLHUB_TOKEN: ${{ inputs.operation != 'reconcile' && secrets.SKILLHUB_TOKEN || '' }}
+          OPERATION: ${{ inputs.operation || 'store' }}
+        run: python3 -B -m scripts.release "$OPERATION"
