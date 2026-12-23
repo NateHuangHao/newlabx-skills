@@ -1,0 +1,29 @@
+{
+  "channel": "stable",
+  "commit": "3513c8bf81c78af5b0b6dac7cc1c222ba6f00faf",
+  "compatibility": "Python >= 3.9",
+  "files": {
+    "SKILL.md": "6876bc34491fdb89d89ebde8bc7189b668c7b59207891cb0c10718594069834a",
+    "config.json": "987a7cc2044859c0ba302eb9a900296a402119aef30325bd0701d0eefebe8bda",
+    "scripts/hosting_cli.py": "0dcfc807b8dc8419d434b44de7ad92fccaf3d5fa9085e85c9b8aaabb33468a18",
+    "scripts/hosting_update.py": "832676b5c5c7b7211b85469247c48a56aed8923742b3b8a3a0d790da27364c4b",
+    "scripts/hosting_update_install.py": "3d449473addaa3cba1221eb26b7994e678166a4976413a19504691828d2bdb16",
+    "scripts/hosting_update_source.py": "f789ef9d2407dc9a3cf938dd66b5ce5e5f990f1a5ba806589702821c88716e9f"
+  },
+  "published_at": "2026-12-23T15:46:36+08:00",
+  "publisher": "user_e80c6639",
+  "release_notes": "newlabx-static-hosting-team 1.1.0 (3513c8bf81c7)",
+  "repository": "NateHuangHao/newlabx-skills",
+  "repository_id": "1508031368",
+  "run_url": "https://github.com/NateHuangHao/newlabx-skills/actions/runs/51281246444",
+  "schema": 1,
+  "sha256": "ce7187023d13dd25f0c9d2568a94a9cb38a68bcbb2990be3c6027b81c405774f",
+  "size": 28210,
+  "skill": "newlabx-static-hosting",
+  "skill_id": "",
+  "slug": "newlabx-static-hosting-team",
+  "tag": "newlabx-static-hosting-v1.1.0",
+  "update_url": "https://raw.githubusercontent.com/NateHuangHao/newlabx-skills/release-index/newlabx-static-hosting/update.json",
+  "version": "1.1.0",
+  "zip_url": "https://github.com/NateHuangHao/newlabx-skills/releases/download/newlabx-static-hosting-v1.1.0/newlabx-static-hosting-1.1.0.zip"
+}
